@@ -20,6 +20,16 @@ There are also some minor config adjustments to improve generation speed, while 
 - [x] Added Inline Resolution extension.
   - Purpose: allows per-line width/height in batch prompt-list workflows via `(r:width, height)` markers; lines without a marker fall back to the WebUI base resolution.
   - Example: `wide shot, city, (r:1024, 1380)` renders that line at `1024x1380`; the marker is removed before generation.
+- [x] Added placeholder support to **Prompts from file or textbox**.
+  - Purpose: lets you place `[prompt]` (or a custom placeholder) anywhere in your main prompt, negative prompt, or Hires prompt so each line is inserted at that exact position instead of only at the start or end.
+  - Example: `prompt1, prompt2, [prompt], prompt3, prompt4` with `looking at viewer` renders as `prompt1, prompt2, looking at viewer, prompt3, prompt4`.
+  - Falls back to the existing **Insert prompts at the (`start` / `end`)** setting when the placeholder is absent or cleared. Strips the placeholder if a line uses CLI options without `--prompt`.
+- [x] Improved SDXL / Illustrious XL complex pose generation and LoRA stack control.
+  - **Multi-chunk pooled conditioning (`adm_in`)**: aggregates OpenCLIP-bigG pooled embeddings across chunks beyond 75 tokens (emphasis-weighted with preserved L2 norm) so pose/camera tags in later chunks still reach SDXL ResNet blocks.
+  - **Sigma-aware orthogonal CFG & outlier spike clamp**: preserves full guidance force during early high-sigma pose formation, damps parallel contrast/saturation overdrive at low sigma, and clamps extreme latent spikes. Configurable under **Settings → Stable Diffusion XL**.
+  - **TE/CLIP step-window gating**: pre-encodes clean prompt conditioning pairs for steps outside `start=`/`stop=`/`step=` windows so delayed character LoRAs don't leak portrait pose priors through CLIP during early pose formation (with step 0 pre-staged to avoid double-baking).
+  - **Automatic multi-LoRA stack normalization**: proportionally scales overlapping LoRAs when their combined weight on a block exceeds **Maximum combined LoRA weight per block** (default `1.25`, logged under `LoRA stack norm`), and damps `OUT00` in style presets (`0.35` in `STYLE_SDXL`, `0.20` in `STYLE_SDXL_PURE`) to reduce pose/content leakage.
+  - **Removed `--fast fp16_accumulation`** from `webui-user.bat` to avoid FP16 accumulation instability.
 
 ## Using Character and Style LoRAs
 
@@ -90,7 +100,9 @@ Behaviour across passes:
 - **ADetailer** — windows are skipped entirely. Face inpainting does not decide composition, so muting the character LoRA there would only remove identity from the fix.
 - **Lowvram** — windows are declined with a warning, because weights are patched per forward pass instead of baked once.
 
-Step windows apply to UNet patches only; text-encoder conditioning is computed before sampling starts and keeps its requested strength. Crossing a window boundary re-bakes the affected weights, which shows up as a brief pause on that step.
+Step windows gate both UNet patches and (when **Gate Text-Encoder (CLIP) conditioning with LoRA step windows** is enabled in Settings → Extra Networks) pre-encoded CLIP prompt conditioning pairs, so steps outside the window run without either UNet or CLIP dataset pose priors. Crossing a window boundary re-bakes the affected weights, which shows up as a brief pause on that step; step 0 is pre-staged prior to initial GPU upload to avoid double-baking.
+
+Overlapping multi-LoRA blocks whose combined weight exceeds **Maximum combined LoRA weight per block** (default `1.25`, under **Normalize overloaded LoRA stacks per block** in Settings → Extra Networks) are proportionally normalized and logged under `LoRA stack norm` in generation metadata.
 
 ### Batch Restriction
 

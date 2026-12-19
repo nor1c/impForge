@@ -99,6 +99,18 @@ def cmdargs(line):
     return res
 
 
+DEFAULT_PROMPT_PLACEHOLDER = "[prompt]"
+
+
+def combine_prompt(base_prompt: str, injected_prompt: str, prompt_position: str, placeholder: str = DEFAULT_PROMPT_PLACEHOLDER) -> str:
+    placeholder = (placeholder or "").strip()
+    if placeholder and placeholder in base_prompt:
+        return base_prompt.replace(placeholder, injected_prompt)
+    if prompt_position == "start":
+        return injected_prompt + " " + base_prompt
+    return base_prompt + " " + injected_prompt
+
+
 def load_prompt_file(file):
     if file is None:
         return None, gr.update(), gr.update(lines=7)
@@ -114,7 +126,15 @@ class Script(scripts.Script):
     def ui(self, is_img2img):
         checkbox_iterate = gr.Checkbox(label="Iterate seed every line", value=False, elem_id=self.elem_id("checkbox_iterate"))
         checkbox_iterate_batch = gr.Checkbox(label="Use same random seed for all lines", value=False, elem_id=self.elem_id("checkbox_iterate_batch"))
-        prompt_position = gr.Radio(["start", "end"], label="Insert prompts at the", elem_id=self.elem_id("prompt_position"), value="start")
+        with gr.Row():
+            prompt_position = gr.Radio(["start", "end"], label="Insert prompts at the", elem_id=self.elem_id("prompt_position"), value="start")
+            prompt_placeholder = gr.Textbox(
+                label="Prompt placeholder (if present in prompt, replaces it instead of start/end)",
+                value=DEFAULT_PROMPT_PLACEHOLDER,
+                placeholder=DEFAULT_PROMPT_PLACEHOLDER,
+                lines=1,
+                elem_id=self.elem_id("prompt_placeholder"),
+            )
 
         prompt_txt = gr.Textbox(label="List of prompt inputs", lines=1, elem_id=self.elem_id("prompt_txt"))
         file = gr.File(label="Upload prompt inputs", type='binary', elem_id=self.elem_id("file"))
@@ -125,9 +145,9 @@ class Script(scripts.Script):
         # We don't shrink back to 1, because that causes the control to ignore [enter], and it may
         # be unclear to the user that shift-enter is needed.
         prompt_txt.change(lambda tb: gr.update(lines=7) if ("\n" in tb) else gr.update(lines=2), inputs=[prompt_txt], outputs=[prompt_txt], show_progress=False)
-        return [checkbox_iterate, checkbox_iterate_batch, prompt_position, prompt_txt]
+        return [checkbox_iterate, checkbox_iterate_batch, prompt_position, prompt_txt, prompt_placeholder]
 
-    def run(self, p, checkbox_iterate, checkbox_iterate_batch, prompt_position, prompt_txt: str):
+    def run(self, p, checkbox_iterate, checkbox_iterate_batch, prompt_position, prompt_txt: str, prompt_placeholder: str = DEFAULT_PROMPT_PLACEHOLDER):
         lines = [x for x in (x.strip() for x in prompt_txt.splitlines()) if x]
 
         p.do_not_save_grid = True
@@ -168,17 +188,29 @@ class Script(scripts.Script):
                 else:
                     setattr(copy_p, k, v)
 
-            if args.get("prompt") and p.prompt:
-                if prompt_position == "start":
-                    copy_p.prompt = args.get("prompt") + " " + p.prompt
-                else:
-                    copy_p.prompt = p.prompt + " " + args.get("prompt")
+            placeholder = (prompt_placeholder or "").strip()
 
-            if args.get("negative_prompt") and p.negative_prompt:
-                if prompt_position == "start":
-                    copy_p.negative_prompt = args.get("negative_prompt") + " " + p.negative_prompt
-                else:
-                    copy_p.negative_prompt = p.negative_prompt + " " + args.get("negative_prompt")
+            injected_prompt = args.get("prompt")
+            if p.prompt:
+                if injected_prompt:
+                    copy_p.prompt = combine_prompt(p.prompt, injected_prompt, prompt_position, placeholder)
+                elif placeholder and placeholder in p.prompt:
+                    copy_p.prompt = p.prompt.replace(placeholder, "")
+
+            injected_negative_prompt = args.get("negative_prompt")
+            if p.negative_prompt:
+                if injected_negative_prompt:
+                    copy_p.negative_prompt = combine_prompt(p.negative_prompt, injected_negative_prompt, prompt_position, placeholder)
+                elif placeholder and placeholder in p.negative_prompt:
+                    copy_p.negative_prompt = p.negative_prompt.replace(placeholder, "")
+
+            hr_prompt = getattr(p, "hr_prompt", "")
+            if hr_prompt and placeholder and placeholder in hr_prompt:
+                copy_p.hr_prompt = hr_prompt.replace(placeholder, injected_prompt or "")
+
+            hr_negative_prompt = getattr(p, "hr_negative_prompt", "")
+            if hr_negative_prompt and placeholder and placeholder in hr_negative_prompt:
+                copy_p.hr_negative_prompt = hr_negative_prompt.replace(placeholder, injected_negative_prompt or "")
 
             proc = process_images(copy_p)
             images += proc.images
