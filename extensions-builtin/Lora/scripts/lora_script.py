@@ -44,19 +44,12 @@ def apply_lora_step_windows(params):
         return
 
     p = getattr(getattr(params, 'denoiser', None), 'p', None)
-
-    # ADetailer sets both flags on the inner img2img it builds per detection.
-    if getattr(p, '_ad_inner', False) or getattr(p, '_ad_disabled', False):
+    if lbw_schedule.should_skip_for_pass(unet, p):
         lbw_schedule.restore(unet)
         return
 
-    if getattr(p, 'is_hr_pass', False):
-        windows = {window for records in schedule.entries.values() for _i, window, _s in records}
-        if any(not lbw_engine.window_is_fractional(window) for window in windows):
-            lbw_schedule.restore(unet)
-            return
-
-    lbw_schedule.update(unet, params.sampling_step, params.total_sampling_steps)
+    step, total_steps = lbw_schedule.resolve_denoiser_step(params)
+    lbw_schedule.update(unet, step, total_steps)
 
 
 def before_ui():
@@ -87,6 +80,9 @@ shared.options_templates.update(shared.options_section(('extra_networks', "Extra
     "lora_not_found_warning_console": shared.OptionInfo(False, "Lora not found warning in console"),
     "lora_not_found_gradio_warning": shared.OptionInfo(False, "Lora not found warning popup in webui"),
     "lora_clamp_effective_weight": shared.OptionInfo(True, "Cap effective LoRA block weight at 1.0").info("role= presets multiply the strength written in the prompt, so 0.9 could apply as 1.03; capping keeps the prompt number honest and stops the LoRA imposing its dataset's posing. Disable to reproduce images made before this was added"),
+    "lora_normalize_stack_overload": shared.OptionInfo(True, "Normalize overloaded LoRA stacks per block").info("proportionally scales overlapping LoRAs when their concurrent weight on the same block exceeds the stack ceiling, preventing multi-LoRA pose lock and latent saturation artifacts"),
+    "lora_stack_ceiling": shared.OptionInfo(1.25, "Maximum combined LoRA weight per block", gr.Slider, {"minimum": 1.0, "maximum": 2.0, "step": 0.05}).info("used when 'Normalize overloaded LoRA stacks per block' is enabled"),
+    "lora_schedule_te": shared.OptionInfo(True, "Gate Text-Encoder (CLIP) conditioning with LoRA step windows").info("pre-encodes clean prompt conditioning for steps outside start=/stop=/step= windows so delayed character LoRAs do not leak solo-portrait CLIP bias into early pose formation"),
 }))
 
 

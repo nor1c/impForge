@@ -146,6 +146,25 @@ class CFGDenoiser(torch.nn.Module):
                 selected = cond_sets.get(clip_skip)
                 if selected is not None:
                     cond, uncond = selected
+
+        te_cond_attr = "_lbw_hr_te_cond_sets" if getattr(self.p, "is_hr_pass", False) else "_lbw_te_cond_sets"
+        te_cond_sets = getattr(self.p, te_cond_attr, None)
+        if te_cond_sets:
+            clip_obj = getattr(getattr(shared.sd_model, "forge_objects", None), "clip", None)
+            clip_patcher = getattr(clip_obj, "patcher", clip_obj)
+            if clip_patcher is not None:
+                import lbw_schedule
+                if self.steps and self.total_steps:
+                    outer_step = min((self.step * self.steps) // self.total_steps, self.steps - 1)
+                    outer_total = self.steps
+                else:
+                    outer_step = self.step
+                    outer_total = self.total_steps
+                sig = lbw_schedule.window_state_signature(clip_patcher, outer_step, outer_total)
+                selected_te = te_cond_sets.get(sig)
+                if selected_te is not None:
+                    cond, uncond = selected_te
+
         cond_composition, cond = prompt_parser.reconstruct_multicond_batch(cond, self.step)
         uncond = prompt_parser.reconstruct_cond_batch(uncond, self.step)
 
@@ -171,6 +190,8 @@ class CFGDenoiser(torch.nn.Module):
 
         denoiser_params = CFGDenoiserParams(x, image_cond, sigma, shared.state.sampling_step, shared.state.sampling_steps, cond, uncond, self)
         cfg_denoiser_callback(denoiser_params)
+        cond = denoiser_params.text_cond
+        uncond = denoiser_params.text_uncond
 
         # Initialize skip_uncond
         skip_uncond = False

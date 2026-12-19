@@ -82,6 +82,26 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
         if getattr(networks, 'last_stack_peaks', ''):
             p.extra_generation_params['LoRA effective peak'] = networks.last_stack_peaks
 
+        if getattr(networks, 'last_stack_norm', ''):
+            p.extra_generation_params['LoRA stack norm'] = networks.last_stack_norm
+
+        # Pre-stage step 0 on the UNet before sampling_prepare uploads weights to
+        # GPU so start>0 LoRAs are not baked at full strength only to be un-baked
+        # immediately on the first denoising call.
+        sd_model = getattr(p, 'sd_model', None)
+        forge_objects = getattr(sd_model, 'forge_objects_after_applying_lora', None) or getattr(sd_model, 'forge_objects', None)
+        unet = getattr(forge_objects, 'unet', None)
+        if unet is not None:
+            pass_steps = (
+                (getattr(p, 'hr_second_pass_steps', 0) or getattr(p, 'steps', None))
+                if getattr(p, 'is_hr_pass', False)
+                else getattr(p, 'steps', None)
+            )
+            try:
+                networks.lbw_schedule.stage_initial_step(unet, p, pass_steps)
+            except Exception:
+                errors.report('Failed to pre-stage step 0 LoRA weights', exc_info=True)
+
         if shared.opts.lora_add_hashes_to_infotext:
             if not getattr(p, "is_hr_pass", False) or not hasattr(p, "lora_hashes"):
                 p.lora_hashes = {}
@@ -95,15 +115,21 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
 
     def deactivate(self, p):
         # A stop= window (or an interrupted start= run) can leave scheduled
-        # patches muted. The patched UNet is cached for the next generation, so
-        # put the baked weights back into their unscheduled state here.
+        # patches muted. The patched UNet and CLIP are cached for the next
+        # generation, so put baked weights back into their unscheduled state.
         forge_objects = getattr(getattr(p, 'sd_model', None), 'forge_objects', None)
         unet = getattr(forge_objects, 'unet', None)
         if unet is not None:
             try:
                 networks.lbw_schedule.restore(unet)
             except Exception:
-                errors.report('Failed to restore scheduled LoRA weights', exc_info=True)
+                errors.report('Failed to restore scheduled UNet LoRA weights', exc_info=True)
+        clip_patcher = networks._clip_patcher(getattr(forge_objects, 'clip', None))
+        if clip_patcher is not None:
+            try:
+                networks.lbw_schedule.restore(clip_patcher)
+            except Exception:
+                errors.report('Failed to restore scheduled CLIP LoRA weights', exc_info=True)
 
         if self.errors:
             p.comment("Networks with errors: " + ", ".join(f"{k} ({v})" for k, v in self.errors.items()))

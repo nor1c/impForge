@@ -27,6 +27,75 @@ chunk. Those objects are found in PromptChunk.fixes and, are placed into FrozenC
 are applied by sd_hijack.EmbeddingsWithFixes's forward function."""
 
 
+def chunk_pooled_weight(chunk, id_end):
+    """Emphasis-weighted content token mass of a 77-token ``PromptChunk``.
+
+    Tokens between ``id_start`` (index 0) and the first ``id_end`` token carry
+    user prompt semantics; trailing padding tokens after the first ``id_end``
+    contribute zero weight so short final chunks or empty padding chunks cannot
+    dilute SDXL's global ``pooled`` scene vector.
+    """
+    tokens = getattr(chunk, 'tokens', None)
+    multipliers = getattr(chunk, 'multipliers', None)
+    if not tokens or not multipliers:
+        return 0.0
+    try:
+        eos_index = tokens.index(id_end, 1) if id_end is not None else len(tokens) - 1
+    except ValueError:
+        eos_index = len(tokens) - 1
+    if eos_index <= 1:
+        return 0.0
+    total = 0.0
+    for weight in multipliers[1:eos_index]:
+        w = float(weight)
+        if w > 0.0:
+            total += w
+    return total
+
+
+def aggregate_pooled_chunks(pooled_list, chunk_weights, enabled=True):
+    """Combine OpenCLIP-bigG ``pooled`` vectors across all non-empty prompt chunks.
+
+    SDXL feeds the 1280-dim pooled vector into ``label_emb`` (``adm_in``) across
+    every ResNet block in the UNet to steer global framing, camera angle, and
+    scene layout. Returning only ``zs[0].pooled`` discards every tag after token
+    75 from that pathway.
+
+    Each chunk is weighted by its emphasis-adjusted content-token mass, and the
+    resulting vector is projected back onto the weighted target L2-norm sphere
+    so ``label_emb`` receives the exact embedding magnitude it was trained on.
+    Single-chunk prompts return ``pooled_list[0]`` verbatim.
+    """
+    if not pooled_list:
+        return None
+    first = pooled_list[0]
+    if not enabled or len(pooled_list) == 1 or not chunk_weights:
+        return first
+
+    stacked = torch.stack([tensor.float() for tensor in pooled_list], dim=0)
+    weights = torch.as_tensor(chunk_weights, dtype=torch.float32, device=stacked.device)
+    if weights.ndim == 1:
+        weights = weights.unsqueeze(-1)
+
+    total_w = weights.sum(dim=0, keepdim=True)
+    # Batch items whose entire token mass sits in chunk 0 (or are completely
+    # empty) keep chunk 0's exact tensor with zero floating-point drift.
+    tail_w = weights[1:].sum(dim=0) if weights.shape[0] > 1 else torch.zeros_like(total_w.squeeze(0))
+    only_chunk0 = (tail_w <= 0.0) | (total_w.squeeze(0) <= 0.0)
+    if bool(torch.all(only_chunk0)):
+        return first
+
+    w_norm = weights / total_w.clamp_min(1e-8)
+    blended = (stacked * w_norm.unsqueeze(-1)).sum(dim=0)
+    chunk_norms = stacked.norm(p=2, dim=-1)
+    target_norm = (chunk_norms * w_norm).sum(dim=0, keepdim=True)
+    blended_norm = blended.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-6)
+    rescaled = blended * (target_norm / blended_norm)
+
+    merged = torch.where(only_chunk0.unsqueeze(-1), stacked[0], rescaled)
+    return merged.to(dtype=first.dtype)
+
+
 class TextConditionalModel(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -213,11 +282,14 @@ class TextConditionalModel(torch.nn.Module):
         chunk_count = max([len(x) for x in batch_chunks])
 
         zs = []
+        chunk_weights = []
         for i in range(chunk_count):
             batch_chunk = [chunks[i] if i < len(chunks) else self.empty_chunk() for chunks in batch_chunks]
 
             tokens = [x.tokens for x in batch_chunk]
             multipliers = [x.multipliers for x in batch_chunk]
+            if self.return_pooled:
+                chunk_weights.append([chunk_pooled_weight(x, self.id_end) for x in batch_chunk])
             self.hijack.fixes = [x.fixes for x in batch_chunk]
 
             for fixes in self.hijack.fixes:
@@ -246,7 +318,9 @@ class TextConditionalModel(torch.nn.Module):
             self.hijack.extra_generation_params["Emphasis"] = opts.emphasis
 
         if self.return_pooled:
-            return torch.hstack(zs), zs[0].pooled
+            multi_chunk = bool(getattr(opts, 'sdxl_multi_chunk_pooled', True))
+            pooled = aggregate_pooled_chunks([z.pooled for z in zs], chunk_weights, enabled=multi_chunk)
+            return torch.hstack(zs), pooled
         else:
             return torch.hstack(zs)
 

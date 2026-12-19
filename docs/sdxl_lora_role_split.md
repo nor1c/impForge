@@ -105,11 +105,11 @@ A bound containing a decimal point is a fraction of the current pass; a whole nu
 | ADetailer | Windows are skipped. Face inpainting does not decide composition, so muting the character LoRA there would only remove identity from the fix. |
 | Lowvram | Windows are declined with a warning. Weights are patched per forward pass from a captured patch list rather than baked once, so muting is not reliably observed. |
 
-Step windows gate UNet patches only. Text-encoder conditioning is computed once before sampling begins, so it cannot follow a step window and keeps the requested TE strength.
+Step windows gate both UNet weight patches and (when **Gate Text-Encoder (CLIP) conditioning with LoRA step windows** is enabled in Settings → Extra Networks) pre-encoded CLIP prompt conditioning pairs, so steps outside the window run without either UNet or CLIP dataset pose priors.
 
-Crossing a window boundary restores the affected weights from the patcher backup and re-bakes them. For a large LoRA this is a brief pause on that step, logged when it exceeds a second.
+Crossing a window boundary restores the affected weights from the preserved patcher backup and re-bakes them without re-pinning CPU memory, and step 0 is pre-staged prior to initial GPU upload so delayed LoRAs do not double-bake at step 0.
 
-Each LoRA is capped at 1.0 individually, but a stack is not: several LoRAs contributing to the same block still add up. A character plus one style LoRA lands around 1.2-1.3 and works normally, so the warning fires above 1.35 — roughly a full extra LoRA's worth of weight on one block. That is the point where prompt-driven pose usually stops responding.
+Each LoRA is capped at 1.0 individually, and overlapping multi-LoRA blocks whose concurrent sum exceeds **Maximum combined LoRA weight per block** (default `1.25`, behind **Normalize overloaded LoRA stacks per block** in Settings → Extra Networks) are proportionally normalized automatically and recorded under `LoRA stack norm` in generation metadata. Style presets also hold `OUT00` (`up_blocks.0.attentions.0`, SDXL's structural content reconstruction block) low (`0.20` in `STYLE_SDXL_PURE`, `0.35` in `STYLE_SDXL`) while keeping `OUT01`–`OUT05` high for style fidelity.
 
 Every load also logs the peak effective weight per LoRA, so the gap between the strength written in the prompt and the weight applied stays visible:
 

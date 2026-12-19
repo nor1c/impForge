@@ -620,6 +620,65 @@ class StableDiffusionProcessing:
             self.c = self.get_conds_with_caching(prompt_parser.get_multicond_learned_conditioning, prompts, total_steps, [self.cached_c], self.extra_network_data)
             self.clip_skip = opts.CLIP_stop_at_last_layers
 
+        self._lbw_te_cond_sets = self._build_lora_te_cond_sets(
+            prompts=prompts,
+            negative_prompts=negative_prompts,
+            pass_steps=self.steps,
+            prompt_steps=total_steps,
+            base_c=self.c,
+            base_uc=self.uc,
+            hires_steps=None,
+        )
+
+    def _build_lora_te_cond_sets(self, prompts, negative_prompts, pass_steps, prompt_steps, base_c, base_uc, hires_steps=None):
+        """Pre-encode CLIP conditioning states when a TE-carrying LoRA has a step window.
+
+        When no active LoRA schedules Text-Encoder patches (or ``lora_schedule_te``
+        is disabled), returns ``None`` immediately with zero extra CLIP calls.
+        """
+        if not getattr(opts, 'lora_schedule_te', True):
+            return None
+        sd_model = getattr(self, 'sd_model', None) or shared.sd_model
+        clip_obj = getattr(getattr(sd_model, 'forge_objects', None), 'clip', None)
+        clip_patcher = getattr(clip_obj, 'patcher', clip_obj)
+        if clip_patcher is None or getattr(getattr(clip_patcher, 'model', None), '_lbw_step_schedule', None) is None:
+            return None
+
+        try:
+            import lbw_schedule
+        except ImportError:
+            return None
+
+        if lbw_schedule.should_skip_for_pass(clip_patcher, self):
+            return None
+
+        states = lbw_schedule.distinct_step_signatures(clip_patcher, pass_steps)
+        if not states:
+            return None
+        if len(states) == 1 and all(active for _win, active in states[0][0]):
+            return None
+
+        cond_sets = {}
+        use_old = shared.opts.use_old_scheduling
+        try:
+            for sig, rep_step in states:
+                if all(active for _win, active in sig) and base_c is not None:
+                    cond_sets[sig] = (base_c, base_uc)
+                    continue
+                lbw_schedule.update(clip_patcher, rep_step, pass_steps)
+                with devices.autocast():
+                    uc_state = (
+                        prompt_parser.get_learned_conditioning(shared.sd_model, negative_prompts, prompt_steps, hires_steps, use_old)
+                        if base_uc is not None
+                        else None
+                    )
+                    c_state = prompt_parser.get_multicond_learned_conditioning(shared.sd_model, prompts, prompt_steps, hires_steps, use_old)
+                cond_sets[sig] = (c_state, uc_state)
+        finally:
+            lbw_schedule.restore(clip_patcher)
+
+        return cond_sets
+
     def get_conds(self):
         return self.c, self.uc
 
@@ -1052,15 +1111,16 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
                 ) if p.extra_network_data else ()
 
                 if getattr(sd_model, '_cached_lora_sig', None) == current_extra_data_sig:
-                    # Same LoRA configuration as last generation - reuse cached patched objects
+                    # Seed forge_objects_after_applying_lora from cached objects;
+                    # still run extra_networks.activate so networks.load_networks
+                    # validates disk mtime/size via its O(1) hash check, writes
+                    # LoRA metadata on repeat runs, and pre-stages step 0 windows.
                     sd_model.forge_objects_after_applying_lora.unet = sd_model._cached_lora_unet
                     sd_model.forge_objects_after_applying_lora.clip = sd_model._cached_lora_clip
-                else:
-                    # LoRA configuration changed or first run - load and cache
-                    sd_model._cached_lora_sig = current_extra_data_sig
-                    extra_networks.activate(p, p.extra_network_data)
-                    sd_model._cached_lora_unet = sd_model.forge_objects_after_applying_lora.unet
-                    sd_model._cached_lora_clip = sd_model.forge_objects_after_applying_lora.clip
+                sd_model._cached_lora_sig = current_extra_data_sig
+                extra_networks.activate(p, p.extra_network_data)
+                sd_model._cached_lora_unet = sd_model.forge_objects_after_applying_lora.unet
+                sd_model._cached_lora_clip = sd_model.forge_objects_after_applying_lora.clip
 
             p.sd_model.forge_objects = p.sd_model.forge_objects_after_applying_lora.shallow_copy()
 
@@ -1679,6 +1739,15 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 self.extra_generation_params["Hires CFG Scale"] = actual_hr_cfg
 
         self.hr_c = self.get_conds_with_caching(prompt_parser.get_multicond_learned_conditioning, hr_prompts, self.firstpass_steps, [self.cached_hr_c, self.cached_c], self.hr_extra_network_data, total_steps)
+        self._lbw_hr_te_cond_sets = self._build_lora_te_cond_sets(
+            prompts=hr_prompts,
+            negative_prompts=hr_negative_prompts,
+            pass_steps=steps,
+            prompt_steps=self.firstpass_steps,
+            base_c=self.hr_c,
+            base_uc=self.hr_uc,
+            hires_steps=total_steps,
+        )
 
     def setup_conds(self):
         if self.is_hr_pass:

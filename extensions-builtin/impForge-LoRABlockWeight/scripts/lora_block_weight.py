@@ -105,10 +105,10 @@ ATYPES =["none","Block ID","values","seed","Original Weights","elements"]
 
 SDXL_ROLE_LBW_PRESETS = {
     # 12-block SDXL order: BASE, IN04, IN05, IN07, IN08, M00, OUT00, OUT01, OUT02, OUT03, OUT04, OUT05.
-    # STYLE keeps late/output blocks high and early/content blocks low to avoid importing clothing/identity.
-    "STYLE_SDXL": "0,0,0,0.15,0.25,0.55,0.75,0.95,1,1,0.9,0.7",
-    # STYLE_PURE fully zeros IN + M00 — zero content leakage. Use when style LoRAs bleed clothing/identity.
-    "STYLE_SDXL_PURE": "0,0,0,0,0,0,0.75,0.95,1,1,0.9,0.7",
+    # STYLE keeps late/output blocks high and early/content blocks low (including OUT00 content reconstruction) to avoid importing clothing/identity/pose.
+    "STYLE_SDXL": "0,0,0,0.15,0.25,0.55,0.35,0.95,1,1,0.9,0.7",
+    # STYLE_PURE fully zeros IN + M00 and damps OUT00 (up_blocks.0.attentions.0 content block) to minimize pose/identity leakage.
+    "STYLE_SDXL_PURE": "0,0,0,0,0,0,0.20,0.95,1,1,0.9,0.7",
     # CHAR keeps early/mid content blocks high and late style/detail blocks low to protect style LoRA.
     "CHAR_SDXL": "1.15,1.15,1.1,1.1,1.05,1,0.8,0.65,0.5,0.35,0.25,0.15",
     # Stronger character lock when clothing/hair still drift.

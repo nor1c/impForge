@@ -185,3 +185,58 @@ def test_infer_role_from_common_directory_names():
     assert lbw_engine.infer_ratios_from_path('models/character_loras/person.safetensors') == lbw_engine.SDXL_PRESETS['CHAR_SDXL']
     assert lbw_engine.infer_ratios_from_path('models/my_styles/look.safetensors') == lbw_engine.SDXL_PRESETS['STYLE_SDXL']
     assert lbw_engine.infer_ratios_from_path('models/misc/style_name.safetensors') is None
+
+
+def test_style_presets_isolate_out00_content_block():
+    """OUT00 (up_blocks.0.attentions.0) reconstructs pose/content, while OUT01 renders style."""
+    out00_idx = lbw_engine.SDXL_BLOCK_ORDER.index('OUT00')
+    out01_idx = lbw_engine.SDXL_BLOCK_ORDER.index('OUT01')
+    pure = lbw_engine.SDXL_PRESETS['STYLE_SDXL_PURE']
+    style = lbw_engine.SDXL_PRESETS['STYLE_SDXL']
+    assert pure[out00_idx] <= 0.25
+    assert style[out00_idx] <= 0.35
+    assert pure[out01_idx] >= 0.95
+    assert style[out01_idx] >= 0.95
+
+
+def test_peak_concurrent_weight_distinguishes_disjoint_from_overlapping_windows():
+    # Disjoint half-open windows [0, 0.3) and [0.3, 1.0) never fire on the same step.
+    disjoint = [
+        (0.9, (None, 0.3, True)),
+        (0.9, (0.3, None, True)),
+    ]
+    assert lbw_engine.peak_concurrent_weight(disjoint) == pytest.approx(0.9)
+
+    # Always-on style LoRAs plus a start=0.20 character LoRA overlap on [0.20, 1.0).
+    overlapping = [
+        (0.35, None),
+        (0.35, None),
+        (0.25, None),
+        (0.55, (0.20, None, True)),
+    ]
+    assert lbw_engine.peak_concurrent_weight(overlapping) == pytest.approx(1.50)
+
+
+def test_normalize_stack_patches_caps_four_lora_overload_and_preserves_sign():
+    key_out01 = 'diffusion_model.output_blocks.1.1.transformer_blocks.0.attn1.to_q.weight'
+    key_in04 = 'diffusion_model.input_blocks.4.1.transformer_blocks.0.attn1.to_q.weight'
+    patches = {
+        # 3 style LoRAs + 1 character LoRA on OUT01 = 1.455 (> 1.25 ceiling)
+        key_out01: [(0.2375, 's1'), (0.3325, 's2'), (0.3325, 's3'), (0.5525, 'char')],
+        # Only 1 LoRA active on IN04 (style LoRAs are 0.0) -> must stay untouched
+        key_in04: [(0.0, 's1'), (0.0, 's2'), (0.0, 's3'), (-0.98, 'char')],
+    }
+    records = [
+        ([(key_out01, 0), (key_in04, 0)], None),
+        ([(key_out01, 1), (key_in04, 1)], None),
+        ([(key_out01, 2), (key_in04, 2)], None),
+        ([(key_out01, 3), (key_in04, 3)], (0.20, None, True)),
+    ]
+    adjusted = lbw_engine.normalize_stack_patches_inplace(patches, records, stack_ceiling=1.25)
+    assert 'OUT01' in adjusted
+    before, after = adjusted['OUT01']
+    assert before == pytest.approx(1.455)
+    assert after == pytest.approx(1.25)
+    assert sum(abs(entry[0]) for entry in patches[key_out01]) == pytest.approx(1.25)
+    assert 'IN04' not in adjusted
+    assert patches[key_in04][3][0] == pytest.approx(-0.98)

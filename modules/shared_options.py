@@ -218,6 +218,13 @@ options_templates.update(options_section(('sdxl', "Stable Diffusion XL", "sd"), 
     "sdxl_crop_left": OptionInfo(0, "crop left coordinate"),
     "sdxl_refiner_low_aesthetic_score": OptionInfo(2.5, "SDXL low aesthetic score", gr.Number).info("used for refiner model negative prompt"),
     "sdxl_refiner_high_aesthetic_score": OptionInfo(6.0, "SDXL high aesthetic score", gr.Number).info("used for refiner model prompt"),
+    "sdxl_multi_chunk_pooled": OptionInfo(True, "Pool global scene conditioning (adm_in) across all prompt chunks").info("aggregates OpenCLIP-bigG pooled embeddings across chunks >75 tokens weighted by emphasis token mass while preserving L2 norm, so pose and camera tags in later chunks still reach SDXL ResNet blocks"),
+    "sdxl_orthogonal_cfg_enabled": OptionInfo(True, "Sigma-aware orthogonal CFG & outlier spike clamp").info("preserves 100% guidance force during early high-sigma pose formation, damps parallel contrast/saturation overdrive at low sigma, and clamps extreme multi-basin latent spikes to prevent corrupted artifacts"),
+    "sdxl_cfg_parallel_eta": OptionInfo(0.35, "Orthogonal CFG: late-step parallel saturation weight (eta)", gr.Slider, {"minimum": 0.0, "maximum": 1.0, "step": 0.05}).info("1.0 = standard CFG parallel strength; 0.25-0.45 prevents color/contrast burning at CFG 5-7 with stacked LoRAs while keeping 100% orthogonal semantic/pose guidance"),
+    "sdxl_cfg_pose_protect_sigma": OptionInfo(3.5, "Orthogonal CFG: full-guidance pose-formation sigma threshold", gr.Slider, {"minimum": 0.5, "maximum": 15.0, "step": 0.25}).info("above this noise sigma, full un-damped guidance runs so difficult poses and camera angles lock cleanly before saturation damping ramps in"),
+    "sdxl_cfg_outlier_clamp": OptionInfo(2.25, "Orthogonal CFG: RMS outlier spike ceiling (0 = off)", gr.Slider, {"minimum": 0.0, "maximum": 6.0, "step": 0.05}).info("resolution-invariant safety ceiling on guided update RMS relative to conditional prediction RMS; stops conflicting pose priors from exploding into corrupted static"),
+    "sdxl_cfg_rescale": OptionInfo(0.3, "SDXL post-CFG standard-deviation rescale", gr.Slider, {"minimum": 0.0, "maximum": 1.0, "step": 0.05}),
+    "sdxl_cfg_rescale_min_cfg": OptionInfo(5.0, "SDXL post-CFG rescale minimum CFG", gr.Slider, {"minimum": 1.0, "maximum": 15.0, "step": 0.5}),
 }))
 
 options_templates.update(options_section(('sd3', "Stable Diffusion 3", "sd"), {

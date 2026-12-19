@@ -26,9 +26,9 @@ Two backend details shape this implementation:
   lists though, so every patcher a schedule has been seen on is tracked and
   mutated together.
 
-Scheduling applies to UNet patches only. Text-encoder conditioning is computed
-once before sampling starts, so a step window cannot change it; the text
-encoder therefore keeps its full requested strength.
+Scheduling gates both UNet weight patches and (when ``lora_schedule_te`` is
+enabled) pre-encoded Text-Encoder (CLIP) conditioning pairs so that early
+composition steps are free of both UNet and CLIP dataset pose priors.
 
 Step windows are declined under lowvram, where weights are patched per forward
 pass from a captured patch list rather than baked once.
@@ -218,7 +218,10 @@ def rebake(patcher, keys):
                 utils.copy_to_param(patcher.model, key, entry.weight)
             else:
                 utils.set_attr_param(patcher.model, key, entry.weight)
-            del backup[key]
+            # Keep backup[key] intact: entry.weight already holds an immutable
+            # clean copy of the unpatched parameter, and deleting backup[key]
+            # forces patch_weight_to_device to re-copy and re-pin CPU memory
+            # (--pin-shared-memory) across thousands of tensors per boundary.
             patcher.patch_weight_to_device(key, device_to=device)
             baked += 1
 
@@ -270,3 +273,105 @@ def restore(patcher):
                     changed.add(key)
     rebake(patcher, changed)
     return changed
+
+
+def resolve_denoiser_step(params):
+    """Resolve the true 0-indexed outer sampling step and pass step count.
+
+    ``shared.state.sampling_step`` is updated inside ``callback_state`` *after*
+    ``CFGDenoiser.forward`` finishes step ``i``, so reading it inside the
+    pre-UNet denoiser callback lags by 1 full step (both step 0 and step 1 see
+    ``0``) and does not account for 2nd-order solvers calling ``forward`` twice
+    per outer step. ``denoiser.step`` is incremented at the end of ``forward``
+    and ``denoiser.total_steps`` scales with ``second_order``, so mapping
+    ``(denoiser.step * denoiser.steps) // denoiser.total_steps`` gives the exact
+    outer step about to be denoised.
+    """
+    denoiser = getattr(params, 'denoiser', None)
+    if denoiser is not None:
+        d_step = getattr(denoiser, 'step', None)
+        d_steps = getattr(denoiser, 'steps', None)
+        d_total = getattr(denoiser, 'total_steps', None)
+        if (
+            isinstance(d_step, int) and d_step >= 0
+            and isinstance(d_steps, int) and d_steps > 0
+            and isinstance(d_total, int) and d_total > 0
+        ):
+            outer_step = min((d_step * d_steps) // d_total, d_steps - 1)
+            return outer_step, d_steps
+    return getattr(params, 'sampling_step', 0), getattr(params, 'total_sampling_steps', None)
+
+
+def should_skip_for_pass(patcher, p):
+    """Whether step windows should be bypassed for the current processing pass.
+
+    * ADetailer face/hand inpainting does not decide global composition, so
+      muting a character LoRA there would strip identity from the fix.
+    * Hires fix resamples at a different step count; fractional windows scale
+      proportionally, while absolute step indices calibrated for the base pass
+      are skipped so they do not mute detail synthesis.
+    """
+    schedule = get_schedule(patcher)
+    if not schedule:
+        return True
+    if p is not None and (getattr(p, '_ad_inner', False) or getattr(p, '_ad_disabled', False)):
+        return True
+    if p is not None and getattr(p, 'is_hr_pass', False):
+        windows = {window for records in schedule.entries.values() for _i, window, _s in records}
+        if any(not lbw_engine.window_is_fractional(window) for window in windows):
+            return True
+    return False
+
+
+def stage_initial_step(patcher, p, total_steps):
+    """Pre-stage step 0 patch strengths before ``sampling_prepare`` uploads weights.
+
+    When a LoRA has ``start > 0``, setting its patch multiplier to ``0.0`` prior
+    to initial GPU weight baking avoids baking full LoRA weights onto the GPU in
+    ``sampling_prepare`` only to immediately un-bake and re-bake them at step 0.
+    """
+    if patcher is None or get_schedule(patcher) is None:
+        return set()
+    if should_skip_for_pass(patcher, p):
+        return restore(patcher)
+    return update(patcher, 0, total_steps)
+
+
+def unique_windows(patcher):
+    """Deterministic ordered tuple of unique step windows registered on ``patcher``."""
+    schedule = get_schedule(patcher)
+    if not schedule:
+        return ()
+    seen = []
+    for records in schedule.entries.values():
+        for _index, window, _strength in records:
+            if window not in seen:
+                seen.append(window)
+    return tuple(seen)
+
+
+def window_state_signature(patcher, step, total_steps, windows=None):
+    """Tuple of ``(window, is_active)`` booleans describing active LoRA windows at ``step``."""
+    if windows is None:
+        windows = unique_windows(patcher)
+    if not windows:
+        return ()
+    return tuple((window, lbw_engine.window_is_active(window, step, total_steps)) for window in windows)
+
+
+def distinct_step_signatures(patcher, total_steps):
+    """Ordered list of ``(signature, first_step)`` across ``0 .. total_steps - 1``.
+
+    Used to pre-encode CLIP conditioning once per distinct active Text-Encoder
+    window combination (typically just 2 states for ``start=0.20``: muted for
+    early pose formation, active for identity synthesis).
+    """
+    windows = unique_windows(patcher)
+    if not windows or not total_steps or total_steps <= 0:
+        return []
+    seen = {}
+    for step in range(int(total_steps)):
+        sig = window_state_signature(patcher, step, total_steps, windows=windows)
+        if sig not in seen:
+            seen[sig] = step
+    return list(seen.items())

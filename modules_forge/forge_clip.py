@@ -118,7 +118,8 @@ class CLIP_SD_XL_G(FrozenCLIPEmbedderWithCustomWords):
             z = outputs.hidden_states[self.wrapped.layer_idx] if hasattr(outputs, 'hidden_states') else outputs[1]
 
         pooled_output = outputs.pooler_output if hasattr(outputs, 'pooler_output') else outputs[2]
-        text_projection = self.wrapped.text_projection
+        clip_g = getattr(getattr(getattr(getattr(sd_models.model_data.sd_model, 'forge_objects', None), 'clip', None), 'cond_stage_model', None), 'clip_g', None)
+        text_projection = getattr(clip_g, 'text_projection', self.wrapped.text_projection)
         pooled_output = pooled_output.float().to(text_projection.device) @ text_projection.float()
         z.pooled = pooled_output
         return z

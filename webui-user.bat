@@ -13,7 +13,6 @@ set COMMANDLINE_ARGS=^
   --cuda-stream ^
   --always-gpu ^
   --force-channels-last ^
-  --fast fp16_accumulation ^
   --vae-in-bf16 ^
   --no-hashing ^
   --use-sage-attention ^

@@ -19,13 +19,15 @@ from ldm_patched.modules.sd import load_lora_for_models
 
 last_lora_summary = []
 last_stack_peaks = ''
-"""Peak effective weight per LoRA, kept so it can be reported again.
+last_stack_norm = ''
+"""Peak effective weight per LoRA and any cross-stack block normalization, kept
+so they can be reported on cached repeat runs as well."""
 
-load_networks() is skipped entirely when a generation reuses the previous
-LoRA configuration, so anything logged only from inside it disappears from the
-second generation onwards. Holding the summary here lets the caller surface it
-either way.
-"""
+
+def _clip_patcher(clip_obj):
+    if clip_obj is None:
+        return None
+    return getattr(clip_obj, 'patcher', clip_obj)
 
 
 def _record_stack_peaks(entries, ceiling):
@@ -129,21 +131,36 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
                 source = 'path'
         resolved.append((ratios, source))
 
+    ceiling = lbw_engine.EFFECTIVE_CEILING if getattr(shared.opts, 'lora_clamp_effective_weight', True) else None
+    stack_ceiling = (
+        float(getattr(shared.opts, 'lora_stack_ceiling', lbw_engine.STACK_EFFECTIVE_CEILING))
+        if getattr(shared.opts, 'lora_normalize_stack_overload', True)
+        else None
+    )
+    schedule_te = bool(getattr(shared.opts, 'lora_schedule_te', True))
+
     targets = []
     for item, name, unet, te, (ratios, source), window in zip(
         networks_on_disk, names, unet_multipliers, te_multipliers, resolved, step_windows
     ):
         file_stat = os.stat(item.filename)
         targets.append((item.filename, file_stat.st_mtime_ns, file_stat.st_size, unet, te, ratios, source, name, window))
-    target_hash = str([
-        (filename, mtime_ns, file_size, unet, te, ratios, source, window)
-        for filename, mtime_ns, file_size, unet, te, ratios, source, name, window in targets
-    ])
+    target_hash = str((
+        ceiling,
+        stack_ceiling,
+        schedule_te,
+        [
+            (filename, mtime_ns, file_size, unet, te, ratios, source, window)
+            for filename, mtime_ns, file_size, unet, te, ratios, source, name, window in targets
+        ],
+    ))
     if not targets:
         loaded_networks.clear()
         last_lora_summary = []
         last_stack_peaks = ''
+        last_stack_norm = ''
         lbw_schedule.clear(current_sd.forge_objects_original.unet)
+        lbw_schedule.clear(_clip_patcher(current_sd.forge_objects_original.clip))
         current_sd.forge_objects.unet = current_sd.forge_objects_original.unet
         current_sd.forge_objects.clip = current_sd.forge_objects_original.clip
         current_sd.forge_objects_after_applying_lora = current_sd.forge_objects_original.shallow_copy()
@@ -165,19 +182,19 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
     # clones taken during sampling; drop any schedule from the previous stack
     # before recording a new one.
     lbw_schedule.clear(working_unet)
-    ceiling = lbw_engine.EFFECTIVE_CEILING if getattr(shared.opts, 'lora_clamp_effective_weight', True) else None
+    lbw_schedule.clear(_clip_patcher(working_clip))
     summaries = []
+    unet_records = []
+    clip_records = []
+    schedule_specs = []
     try:
         for filename, mtime_ns, file_size, strength_model, strength_clip, ratios, source, name, window in targets:
             lora_sd = load_lora_state_dict(filename, mtime_ns, file_size)
             before_unet = lbw_engine.snapshot_patches(working_unet.patches) if working_unet is not None else {}
             before_clip = {}
-            if working_clip is not None:
-                clip_patches = getattr(working_clip, 'patches', None)
-                if clip_patches is None and hasattr(working_clip, 'patcher'):
-                    clip_patches = getattr(working_clip.patcher, 'patches', None)
-                if clip_patches is not None:
-                    before_clip = lbw_engine.snapshot_patches(clip_patches)
+            clip_patcher = _clip_patcher(working_clip)
+            if clip_patcher is not None and hasattr(clip_patcher, 'patches'):
+                before_clip = lbw_engine.snapshot_patches(clip_patcher.patches)
 
             working_unet, working_clip = load_lora_for_models(
                 working_unet, working_clip, lora_sd, strength_model, strength_clip, filename=filename
@@ -186,21 +203,51 @@ def load_networks(names, te_multipliers=None, unet_multipliers=None, dyn_dims=No
                 working_unet, working_clip, before_unet, before_clip, ratios,
                 lora_name=filename, ceiling=ceiling,
             ) if ratios is not None else lbw_engine.new_stats()
-            # Step windows only gate UNet patches. Text-encoder conditioning is
-            # computed once before sampling starts, so it cannot follow a step
-            # window and keeps the requested strength.
-            lbw_schedule.collect(working_unet, before_unet, window, label=name)
+
+            added_unet = list(lbw_engine.diff_added_keys(working_unet.patches, before_unet)) if working_unet is not None else []
+            clip_patcher = _clip_patcher(working_clip)
+            added_clip = (
+                list(lbw_engine.diff_added_keys(clip_patcher.patches, before_clip))
+                if clip_patcher is not None and hasattr(clip_patcher, 'patches')
+                else []
+            )
+            unet_records.append((added_unet, window))
+            clip_records.append((added_clip, window))
+            schedule_specs.append((before_unet, before_clip, window, name))
+
             preset = next((key for key, value in lbw_engine.SDXL_PRESETS.items() if value == ratios), 'custom' if ratios else 'flat')
             window_note = f',steps:{lbw_engine.format_window(window)}' if window is not None else ''
             summaries.append(
                 f'{name}={preset}/{source},TE:{strength_clip:g},UNet:{strength_model:g}{window_note},'
                 f"scaled:{stats['scaled']},folded:{stats['folded']},passthrough:{stats['passthrough']},unknown:{stats['unknown']}"
             )
+
+        # Normalize multi-LoRA block overload before collecting step schedules
+        # so scheduled entries store and restore the normalized target weights.
+        adjusted = lbw_engine.apply_stack_normalization(
+            working_unet, working_clip, unet_records, clip_records, stack_ceiling=stack_ceiling,
+        )
+        if adjusted:
+            ordered = sorted(
+                adjusted.items(),
+                key=lambda item: lbw_engine.SDXL_BLOCK_ORDER.index(item[0]) if item[0] in lbw_engine.SDXL_BLOCK_ORDER else len(lbw_engine.SDXL_BLOCK_ORDER),
+            )
+            last_stack_norm = ', '.join(f'{slot}:{before:.2f}->{after:.2f}' for slot, (before, after) in ordered)
+        else:
+            last_stack_norm = ''
+
+        clip_patcher = _clip_patcher(working_clip)
+        for before_unet, before_clip, window, name in schedule_specs:
+            lbw_schedule.collect(working_unet, before_unet, window, label=name)
+            if schedule_te and clip_patcher is not None:
+                lbw_schedule.collect(clip_patcher, before_clip, window, label=f'{name} (TE)')
     except Exception:
         loaded_networks.clear()
         last_lora_summary = []
         last_stack_peaks = ''
+        last_stack_norm = ''
         lbw_schedule.clear(current_sd.forge_objects_original.unet)
+        lbw_schedule.clear(_clip_patcher(current_sd.forge_objects_original.clip))
         current_sd.current_lora_hash = str([])
         current_sd.forge_objects.unet = current_sd.forge_objects_original.unet
         current_sd.forge_objects.clip = current_sd.forge_objects_original.clip

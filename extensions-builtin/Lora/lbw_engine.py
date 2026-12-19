@@ -20,11 +20,17 @@ CLIP_LATE_FRACTION = 1.0 / 3.0
 # computed once before sampling, so a step window cannot relieve this path; the
 # preset is the only place to address it. BASE is therefore held below 1.0 while
 # BASE_LATE keeps its original value, so trigger-word binding is unchanged.
+# OUT00 (diffusion_model.output_blocks.0 / up_blocks.0.attentions.0) is SDXL's
+# primary structural/content reconstruction block rather than a surface-style
+# block (B-LoRA, Frenkel et al., ECCV 2024), whereas OUT01 (attentions.1) and
+# OUT02-OUT05 govern visual style, palette, shading, and lineart. Keeping OUT00
+# low in the style presets prevents stacked style LoRAs from stiffening pose
+# geometry while preserving full artistic rendering across OUT01-OUT05.
 SDXL_PRESETS = {
     'ALL': (1.0,) * 13,
     'NONE': (0.0,) * 13,
-    'STYLE_SDXL': (0, 0, 0, 0.15, 0.25, 0.55, 0.75, 0.95, 1.0, 1.0, 0.9, 0.7, 0.35),
-    'STYLE_SDXL_PURE': (0, 0, 0, 0, 0, 0, 0.75, 0.95, 1.0, 1.0, 0.9, 0.7, 0.0),
+    'STYLE_SDXL': (0, 0, 0, 0.15, 0.25, 0.55, 0.35, 0.95, 1.0, 1.0, 0.9, 0.7, 0.35),
+    'STYLE_SDXL_PURE': (0, 0, 0, 0, 0, 0, 0.20, 0.95, 1.0, 1.0, 0.9, 0.7, 0.0),
     'CHAR_SDXL': (0.85, 1.15, 1.1, 1.1, 1.05, 1.0, 0.8, 0.65, 0.5, 0.35, 0.25, 0.15, 0.7),
     'CHAR_SDXL_STRONG': (0.9, 1.25, 1.2, 1.15, 1.1, 1.05, 0.9, 0.7, 0.5, 0.3, 0.2, 0.1, 0.8),
     'CHAR_SDXL_MAX': (0.95, 1.4, 1.3, 1.25, 1.2, 1.1, 1.0, 0.8, 0.6, 0.4, 0.25, 0.15, 0.9),
@@ -444,6 +450,141 @@ def format_window(window):
 # sits above it: warn when a block carries roughly a full extra LoRA's worth of
 # weight, not whenever two LoRAs overlap.
 STACK_WARN_THRESHOLD = 1.35
+STACK_EFFECTIVE_CEILING = 1.25
+
+
+def peak_concurrent_weight(weighted_windows):
+    """Peak concurrent absolute weight across ``(abs_weight, window)`` entries.
+
+    LoRAs gated to disjoint step intervals (for example ``stop=0.3`` paired with
+    ``start=0.3``) never act on the same denoising step, so their weights do not
+    add together. Unscheduled entries apply across the entire run. Mixed
+    fractional and absolute windows do not share a coordinate until the step
+    count is known, so they are treated conservatively as active everywhere.
+    """
+    always_on = 0.0
+    frac_intervals = []
+    abs_intervals = []
+    for weight, window in weighted_windows:
+        w = abs(float(weight))
+        if w == 0.0:
+            continue
+        if window is None:
+            always_on += w
+            continue
+        start, stop, is_fraction = window
+        if is_fraction:
+            lo = 0.0 if start is None else float(start)
+            hi = 1.0 if stop is None else float(stop)
+            frac_intervals.append((lo, hi, w))
+        else:
+            lo = 0 if start is None else int(start)
+            hi = 10**9 if stop is None else int(stop)
+            abs_intervals.append((lo, hi, w))
+
+    def sweep_peak(intervals):
+        if not intervals:
+            return 0.0
+        events = []
+        for lo, hi, w in intervals:
+            if hi > lo:
+                events.append((lo, 1, w))
+                events.append((hi, 0, -w))
+        # Closing events (order 0) sort before opening events (order 1) at the
+        # same boundary so adjacent half-open intervals [a, b) and [b, c) do
+        # not double-count at b.
+        events.sort(key=lambda item: (item[0], item[1]))
+        running = 0.0
+        best = 0.0
+        for _pos, _kind, delta in events:
+            running += delta
+            if running > best:
+                best = running
+        return best
+
+    if frac_intervals and abs_intervals:
+        # Conservative bound when both forms appear in one stack.
+        return always_on + sweep_peak(frac_intervals) + sweep_peak(abs_intervals)
+    return always_on + sweep_peak(frac_intervals) + sweep_peak(abs_intervals)
+
+
+def normalize_stack_patches_inplace(patches_dict, lora_added_records, stack_ceiling=STACK_EFFECTIVE_CEILING):
+    """Proportionally scale multi-LoRA overlap so concurrent weight stays <= ``stack_ceiling``.
+
+    ``lora_added_records`` is an iterable of ``(added_keys, window)`` pairs, one
+    per LoRA loaded in the current stack, where ``added_keys`` is the list of
+    ``(key, entry_index)`` entries added to ``patches_dict`` by that LoRA.
+
+    Single-LoRA keys are untouched (already governed by ``EFFECTIVE_CEILING``).
+    Returns a dict mapping block slot (or ``'other'``) to ``(peak_before, peak_after)``
+    for blocks that were scaled down.
+    """
+    if stack_ceiling is None or stack_ceiling <= 0 or patches_dict is None:
+        return {}
+
+    per_key = {}
+    for added_keys, window in lora_added_records:
+        for key, index in added_keys:
+            entries = patches_dict.get(key)
+            if entries is None or index >= len(entries):
+                continue
+            per_key.setdefault(key, []).append((index, window))
+
+    adjusted_blocks = {}
+    for key, records in per_key.items():
+        if len(records) < 2:
+            continue
+        entries = patches_dict[key]
+        nonzero = [(idx, win, entries[idx][0]) for idx, win in records if entries[idx][0] != 0.0]
+        if len(nonzero) < 2:
+            continue
+        peak = peak_concurrent_weight((strength, win) for _idx, win, strength in nonzero)
+        if peak <= stack_ceiling + 1e-6:
+            continue
+        factor = float(stack_ceiling) / peak
+        for idx, _win, strength in nonzero:
+            entry = entries[idx]
+            entries[idx] = (strength * factor,) + tuple(entry[1:])
+
+        slot = classify_key(key).slot or 'other'
+        after = peak * factor
+        prev = adjusted_blocks.get(slot)
+        if prev is None or peak > prev[0]:
+            adjusted_blocks[slot] = (peak, after)
+
+    return adjusted_blocks
+
+
+def apply_stack_normalization(unet_patcher, clip_patcher, unet_records, clip_records, stack_ceiling=STACK_EFFECTIVE_CEILING):
+    """Normalize multi-LoRA block overload across UNet and CLIP patchers."""
+    adjusted = {}
+    if stack_ceiling is None or stack_ceiling <= 0:
+        return adjusted
+
+    if unet_patcher is not None and hasattr(unet_patcher, 'patches'):
+        for slot, pair in normalize_stack_patches_inplace(unet_patcher.patches, unet_records, stack_ceiling).items():
+            prev = adjusted.get(slot)
+            if prev is None or pair[0] > prev[0]:
+                adjusted[slot] = pair
+
+    if clip_patcher is not None:
+        clip_patches = getattr(clip_patcher, 'patches', None)
+        if clip_patches is None and hasattr(clip_patcher, 'patcher'):
+            clip_patches = getattr(clip_patcher.patcher, 'patches', None)
+        if clip_patches is not None:
+            for slot, pair in normalize_stack_patches_inplace(clip_patches, clip_records, stack_ceiling).items():
+                prev = adjusted.get(slot)
+                if prev is None or pair[0] > prev[0]:
+                    adjusted[slot] = pair
+
+    if adjusted:
+        ordered = sorted(
+            adjusted.items(),
+            key=lambda item: SDXL_BLOCK_ORDER.index(item[0]) if item[0] in SDXL_BLOCK_ORDER else len(SDXL_BLOCK_ORDER),
+        )
+        detail = ', '.join(f'{slot}:{before:.2f}->{after:.2f}' for slot, (before, after) in ordered)
+        logger.info('[LBW] normalized stacked LoRA block overload (ceiling %.2f): %s', stack_ceiling, detail)
+    return adjusted
 
 
 def effective_weights(unet_strength, te_strength, ratios, ceiling=EFFECTIVE_CEILING):

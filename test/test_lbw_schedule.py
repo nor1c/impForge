@@ -264,8 +264,8 @@ def test_rebake_restores_backup_before_repatching():
             sys.modules.pop(name, None)
 
     assert restored == {'unet.layer': 'original'}
-    # Backup is dropped so patch_weight_to_device takes a fresh one.
-    assert 'unet.layer' not in patcher.backup
+    # Backup is intentionally preserved so pinned CPU weights are not re-allocated per boundary.
+    assert patcher.backup['unet.layer'] is backup
     assert patcher.rebaked == ['unet.layer']
 
 
@@ -344,3 +344,40 @@ def test_effective_weights_expose_what_actually_runs():
     assert capped['IN04'] == pytest.approx(1.0)
     # BASE is now held below 1.0, so it is unaffected by the cap.
     assert capped['BASE'] == pytest.approx(raw['BASE'])
+
+
+def test_resolve_denoiser_step_eliminates_callback_lag_and_handles_second_order():
+    # First-order sampler (28 outer steps, 28 inner evaluations): step 1 must
+    # resolve to 1 even when shared.state.sampling_step is still lagging at 0.
+    denoiser_1st = types.SimpleNamespace(step=1, steps=28, total_steps=28)
+    params_1st = types.SimpleNamespace(sampling_step=0, total_sampling_steps=28, denoiser=denoiser_1st)
+    assert lbw_schedule.resolve_denoiser_step(params_1st) == (1, 28)
+
+    # Second-order sampler (28 outer steps, 56 inner evaluations): inner calls
+    # 8 and 9 both belong to outer step 4.
+    for inner in (8, 9):
+        denoiser_2nd = types.SimpleNamespace(step=inner, steps=28, total_steps=56)
+        params_2nd = types.SimpleNamespace(sampling_step=3, total_sampling_steps=28, denoiser=denoiser_2nd)
+        assert lbw_schedule.resolve_denoiser_step(params_2nd) == (4, 28)
+
+
+def test_stage_initial_step_and_te_distinct_signatures():
+    patcher = FakePatcher()
+    patcher.patches['clip.layer'] = [(0.75, 'delta')]
+    lbw_schedule.collect(patcher, {}, (0.20, None, True), label='char_te')
+
+    # Pre-staging step 0 mutes start=0.20 before initial GPU load.
+    p_base = types.SimpleNamespace(_ad_inner=False, _ad_disabled=False, is_hr_pass=False)
+    lbw_schedule.stage_initial_step(patcher, p_base, total_steps=28)
+    assert patcher.patches['clip.layer'][0][0] == 0.0
+
+    # ADetailer inner pass bypasses muting and restores full character identity.
+    p_ad = types.SimpleNamespace(_ad_inner=True, _ad_disabled=False, is_hr_pass=False)
+    lbw_schedule.stage_initial_step(patcher, p_ad, total_steps=28)
+    assert patcher.patches['clip.layer'][0][0] == pytest.approx(0.75)
+
+    # Distinct TE conditioning states across 28 steps: muted at step 0, active from step 6.
+    states = lbw_schedule.distinct_step_signatures(patcher, total_steps=28)
+    assert len(states) == 2
+    assert states[0][1] == 0 and states[0][0][0][1] is False
+    assert states[1][1] == 6 and states[1][0][0][1] is True

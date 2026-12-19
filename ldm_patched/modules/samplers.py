@@ -406,14 +406,20 @@ def _epsilon_scaling_post_cfg(args, scaling_factor: float):
 
 def _resolve_perf_opts(model_options):
     """Perf: resolve shared.opts lookups once per sampling run instead of
-    once per denoising step. Cached on model_options so the inner cfg_function
-    can read locals instead of going through shared.opts.data.get() every step."""
+    once per denoising step. Cached on model_options (and invalidated in
+    sampling_prepare) so the inner cfg_function can read locals instead of
+    going through shared.opts.data.get() every step."""
     cache = model_options.get("_perf_opts_cache")
     if cache is not None:
         return cache
+    opts_data = getattr(shared.opts, "data", {}) or {}
     cache = {
-        "sdxl_cfg_rescale": float(shared.opts.data.get("sdxl_cfg_rescale", 0.0)),
-        "sdxl_cfg_rescale_min_cfg": float(shared.opts.data.get("sdxl_cfg_rescale_min_cfg", 5.0)),
+        "sdxl_cfg_rescale": float(opts_data.get("sdxl_cfg_rescale", getattr(shared.opts, "sdxl_cfg_rescale", 0.0))),
+        "sdxl_cfg_rescale_min_cfg": float(opts_data.get("sdxl_cfg_rescale_min_cfg", getattr(shared.opts, "sdxl_cfg_rescale_min_cfg", 5.0))),
+        "sdxl_orthogonal_cfg_enabled": bool(opts_data.get("sdxl_orthogonal_cfg_enabled", getattr(shared.opts, "sdxl_orthogonal_cfg_enabled", True))),
+        "sdxl_cfg_parallel_eta": float(opts_data.get("sdxl_cfg_parallel_eta", getattr(shared.opts, "sdxl_cfg_parallel_eta", 0.35))),
+        "sdxl_cfg_pose_protect_sigma": float(opts_data.get("sdxl_cfg_pose_protect_sigma", getattr(shared.opts, "sdxl_cfg_pose_protect_sigma", 3.5))),
+        "sdxl_cfg_outlier_clamp": float(opts_data.get("sdxl_cfg_outlier_clamp", getattr(shared.opts, "sdxl_cfg_outlier_clamp", 2.25))),
         "is_sdxl": bool(getattr(shared.sd_model, "is_sdxl", False)),
         "epsilon_scaling_enabled": bool(getattr(shared.opts, "epsilon_scaling_enabled", False)),
         "epsilon_scaling_factor": float(getattr(shared.opts, "epsilon_scaling_factor", 1.005)),
@@ -422,15 +428,85 @@ def _resolve_perf_opts(model_options):
     return cache
 
 
-def _sdxl_cfg_rescale_post_cfg(cfg_result, cond_pred, cond_scale, perf_opts=None):
+def _sigma_pose_ramp(timestep, ref_tensor, sigma_high, sigma_low=1.0):
+    """Device-native 0 -> 1 ramp as sigma falls from ``sigma_high`` to ``sigma_low``.
+
+    Avoids ``.item()`` host synchronization inside the per-step hot path.
+    At ``sigma >= sigma_high`` (macro-pose and camera formation), returns 0 so
+    full guidance force is preserved; at ``sigma <= sigma_low`` (surface/detail
+    polish), returns 1 so parallel saturation damping and std-rescale engage.
+    """
+    shape = (-1,) + (1,) * (ref_tensor.ndim - 1)
+    if timestep is None or sigma_high <= 0.0:
+        return ref_tensor.new_ones((1,) * ref_tensor.ndim, dtype=torch.float32)
+    if torch.is_tensor(timestep):
+        t = timestep.to(device=ref_tensor.device, dtype=torch.float32).reshape(shape)
+    else:
+        t = torch.full((1,) * ref_tensor.ndim, float(timestep), device=ref_tensor.device, dtype=torch.float32)
+    low = min(float(sigma_low), float(sigma_high) - 1e-4)
+    span = max(float(sigma_high) - low, 1e-4)
+    return ((float(sigma_high) - t) / span).clamp(0.0, 1.0)
+
+
+def apply_sdxl_pose_preserving_cfg(cond_pred, uncond_pred, effective_scale, timestep, perf_opts):
+    """Sigma-aware orthogonal guidance (APG) with resolution-invariant RMS spike clamping.
+
+    Decomposes ``diff = cond_pred - uncond_pred`` relative to ``cond_pred`` into:
+      * ``diff_orth`` (orthogonal to ``cond_pred``): structural, pose, and
+        compositional steering without inflating global contrast energy.
+      * ``diff_parallel`` (colinear with ``cond_pred``): global contrast and
+        color saturation amplification responsible for high-CFG / multi-LoRA burn.
+
+    During early high-sigma steps (``sigma >= pose_protect_sigma``), ``eta = 1``
+    keeps 100% of both components to lock difficult poses and camera angles.
+    As sigma drops into detail synthesis, ``diff_parallel`` tapers smoothly to
+    ``parallel_eta`` while ``diff_orth`` stays at 100%. A resolution-invariant
+    RMS ceiling simultaneously clamps pathological multi-basin spikes before
+    they diverge into corrupted latent artifacts.
+    """
+    if effective_scale <= 1.0:
+        return uncond_pred + (cond_pred - uncond_pred) * effective_scale
+
+    c_f = cond_pred.float()
+    u_f = uncond_pred.float()
+    diff = c_f - u_f
+    dims = tuple(range(1, c_f.ndim))
+
+    sigma_high = perf_opts.get("sdxl_cfg_pose_protect_sigma", 3.5)
+    parallel_eta = max(0.0, min(1.0, float(perf_opts.get("sdxl_cfg_parallel_eta", 0.35))))
+    ramp = _sigma_pose_ramp(timestep, c_f, sigma_high=sigma_high, sigma_low=1.0)
+
+    c_norm = torch.linalg.vector_norm(c_f, ord=2, dim=dims, keepdim=True).clamp_min(1e-6)
+    c_unit = c_f / c_norm
+    diff_parallel = (diff * c_unit).sum(dim=dims, keepdim=True) * c_unit
+    diff_orth = diff - diff_parallel
+
+    eta_sigma = 1.0 - ramp * (1.0 - parallel_eta)
+    guided_delta = (float(effective_scale) - 1.0) * (diff_orth + eta_sigma * diff_parallel)
+
+    outlier_clamp = float(perf_opts.get("sdxl_cfg_outlier_clamp", 2.25))
+    if outlier_clamp > 0.0:
+        cond_rms = c_f.pow(2).mean(dim=dims, keepdim=True).sqrt().clamp_min(0.75)
+        delta_rms = guided_delta.pow(2).mean(dim=dims, keepdim=True).sqrt().clamp_min(1e-6)
+        clamp_factor = ((outlier_clamp * cond_rms) / delta_rms).clamp(max=1.0)
+        guided_delta = guided_delta * clamp_factor
+
+    return (c_f + guided_delta).to(cond_pred.dtype)
+
+
+def _sdxl_cfg_rescale_post_cfg(cfg_result, cond_pred, cond_scale, timestep=None, perf_opts=None):
     if perf_opts is not None:
         rescale = perf_opts["sdxl_cfg_rescale"]
         min_cfg = perf_opts["sdxl_cfg_rescale_min_cfg"]
         is_sdxl = perf_opts["is_sdxl"]
+        ortho_enabled = perf_opts.get("sdxl_orthogonal_cfg_enabled", False)
+        sigma_high = perf_opts.get("sdxl_cfg_pose_protect_sigma", 3.5)
     else:
         rescale = float(shared.opts.data.get("sdxl_cfg_rescale", 0.0))
         min_cfg = float(shared.opts.data.get("sdxl_cfg_rescale_min_cfg", 5.0))
         is_sdxl = getattr(shared.sd_model, "is_sdxl", False)
+        ortho_enabled = False
+        sigma_high = 3.5
 
     if rescale <= 0.0 or cond_scale < min_cfg:
         return cfg_result
@@ -438,10 +514,21 @@ def _sdxl_cfg_rescale_post_cfg(cfg_result, cond_pred, cond_scale, perf_opts=None
         return cfg_result
 
     dims = tuple(range(1, cfg_result.ndim))
-    cfg_std = cfg_result.float().std(dim=dims, keepdim=True)
-    cond_std = cond_pred.float().std(dim=dims, keepdim=True)
-    cfg_rescaled = cfg_result * (cond_std / cfg_std.clamp_min(1e-6)).to(cfg_result.dtype)
+    cfg_f = cfg_result.float()
+    cond_f = cond_pred.float()
+    cfg_std = cfg_f.std(dim=dims, keepdim=True)
+    cond_std = cond_f.std(dim=dims, keepdim=True)
 
+    if ortho_enabled:
+        # Gate std-rescaling out during high-sigma pose formation and preserve
+        # spatial mean so offset-noise LoRAs do not suffer DC brightness drift.
+        ramp = _sigma_pose_ramp(timestep, cfg_f, sigma_high=sigma_high, sigma_low=1.0)
+        eff_rescale = float(rescale) * ramp
+        cfg_mean = cfg_f.mean(dim=dims, keepdim=True)
+        cfg_rescaled = (cfg_f - cfg_mean) * (cond_std / cfg_std.clamp_min(1e-6)) + cfg_mean
+        return (cfg_rescaled * eff_rescale + cfg_f * (1.0 - eff_rescale)).to(cfg_result.dtype)
+
+    cfg_rescaled = cfg_result * (cond_std / cfg_std.clamp_min(1e-6)).to(cfg_result.dtype)
     return cfg_rescaled * rescale + cfg_result * (1.0 - rescale)
 
 
@@ -452,6 +539,16 @@ def cfg_function(model, cond_pred, uncond_pred, cond_scale, x, timestep, model_o
         edit_strength = 1.0
     else:
         edit_strength = sum((item.get('strength', 1) for item in cond))
+
+    # Perf: resolve shared.opts once per run, cached on model_options.
+    perf_opts = _resolve_perf_opts(model_options)
+    use_native_ortho = (
+        uncond_pred is not None
+        and perf_opts["is_sdxl"]
+        and perf_opts["sdxl_orthogonal_cfg_enabled"]
+        and "sampler_cfg_function" not in model_options
+        and not model_options.get("sampler_post_cfg_function")
+    )
 
     if "sampler_cfg_function" in model_options:
         args = {
@@ -469,6 +566,10 @@ def cfg_function(model, cond_pred, uncond_pred, cond_scale, x, timestep, model_o
         cfg_result = x - model_options["sampler_cfg_function"](args)
     elif uncond_pred is None:
         cfg_result = cond_pred
+    elif use_native_ortho:
+        cfg_result = apply_sdxl_pose_preserving_cfg(
+            cond_pred, uncond_pred, cond_scale * edit_strength, timestep, perf_opts
+        )
     elif not math.isclose(edit_strength, 1.0):
         cfg_result = uncond_pred + (cond_pred - uncond_pred) * cond_scale * edit_strength
     else:
@@ -479,11 +580,8 @@ def cfg_function(model, cond_pred, uncond_pred, cond_scale, x, timestep, model_o
                 "sigma": timestep, "model_options": model_options, "input": x}
         cfg_result = fn(args)
 
-    # Perf: resolve shared.opts once per run, cached on model_options.
-    perf_opts = _resolve_perf_opts(model_options)
-
     if uncond_pred is not None and perf_opts["sdxl_cfg_rescale"] > 0.0 and perf_opts["is_sdxl"]:
-        cfg_result = _sdxl_cfg_rescale_post_cfg(cfg_result, cond_pred, cond_scale, perf_opts=perf_opts)
+        cfg_result = _sdxl_cfg_rescale_post_cfg(cfg_result, cond_pred, cond_scale, timestep=timestep, perf_opts=perf_opts)
 
     if perf_opts["epsilon_scaling_enabled"]:
         scaling_factor = perf_opts["epsilon_scaling_factor"]
